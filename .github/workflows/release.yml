@@ -1,0 +1,43 @@
+name: Release
+
+# Pushing a tag like "0.1.0" creates a draft release with the files of exactly that commit
+on:
+  push:
+    tags: ["[0-9]*"]
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # Create the release
+      id-token: write        # Sign the attestation
+      attestations: write    # Save the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that both files contain the version of the tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -F "VERSION = \"$version\"" bb_mod_viewer.html
+          grep -F "VERSION = \"$version\"" bb_mod_viewer.pyw
+
+      - name: Attest that the files come from this commit
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            bb_mod_viewer.html
+            bb_mod_viewer.pyw
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME"
+          bb_mod_viewer.html bb_mod_viewer.pyw
+          --repo "$GITHUB_REPOSITORY"
+          --verify-tag --draft
+          --title "$GITHUB_REF_NAME" --notes ""
