@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<!--
+BB Mod Viewer for Battle Brothers
+
+Shows which mods are in the data folder of the game, what they require and which of them nobody needs.
+Open this file with a browser, it needs nothing else.
+
+The browser only lets this page read the folder that you choose. It can't change files or start programs.
+The Content-Security-Policy below also blocks normal requests to the internet.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>BB Mod Viewer</title>
+<style>
+	html { color-scheme: dark; }	/* Dark scrollbars */
+	body { box-sizing: border-box; height: 100vh; margin: 0; padding: 8px; display: flex; flex-direction: column; gap: 8px; background: #26221d; color: #e6dcc8; font: 13px "Segoe UI", sans-serif; }
+	button { background: #3f382f; color: inherit; border: 1px solid #4a4238; font: inherit; cursor: pointer; }
+	button:hover { background: #7a4a1e; }
+	#choose { padding: 6px 12px; margin-right: 8px; }
+	#status, .category { color: #a89c88; }
+
+	#listFrame { height: 55%; flex-shrink: 0; overflow: auto; resize: vertical; background: #332e27; }
+	table { border-collapse: collapse; }
+	th { position: sticky; top: 0; padding: 0; }
+	th div { overflow: hidden; resize: horizontal; }
+	th button { width: 100%; padding: 3px 24px 3px 12px; text-align: left; white-space: nowrap; }
+	td { padding: 3px 12px; white-space: nowrap; }
+	.fitted td { max-width: 0; overflow: hidden; text-overflow: ellipsis; }	/* Lets a column be smaller than its text */
+	tr.category { cursor: pointer; }
+	tr[tabindex] { cursor: default; outline: none; }
+	tr[tabindex] td:first-child { padding-left: 32px; }
+	tr.selected { background: #7a4a1e; color: #ffffff; }
+
+	#details { flex: 1; min-height: 0; display: flex; gap: 8px; }
+	#details div { overflow: auto; padding: 8px; background: #332e27; }
+	#details #left { box-sizing: border-box; width: 50%; resize: horizontal; }
+	#details #right { flex: 1; }
+	#details p { margin: 0; overflow-wrap: anywhere; }
+	#details .title { font-size: 18px; font-weight: bold; }
+	#details .heading { margin-top: 8px; color: #d9b45b; }
+	#details .item { padding-left: 12px; }
+	.problem { color: #ff8a70; }
+	.notRequired { color: #d9b45b; }
+</style>
+</head>
+<body>
+<div>
+	<button id="choose">Choose game folder...</button>
+	<input id="folder" type="file" webkitdirectory hidden>
+	<span id="status">Please choose the folder of Battle Brothers. Nothing is uploaded, even if your browser asks about it</span>
+</div>
+<div id="listFrame"><table id="table"><thead><tr id="titles"></tr></thead><tbody id="list"></tbody></table></div>
+<div id="details"><div id="left"></div><div id="right"></div></div>
+<div id="summary"></div>
+
+<script>
+"use strict";
+
+const VERSION = "1.0.0";	// Shown in the title, so that we can recognize outdated versions on screenshots
+
+const MODERN = "Modern Hooks", LEGACY = "Old mod_hooks", OTHER = "Other";
+const FRAMEWORK_IDS = {[MODERN]: "mod_modern_hooks", [LEGACY]: "mod_hooks"};	// Every mod needs the framework it registers with, but no mod declares that
+const ENGINE_ID = "mod_modern_engine";	// Registered by a different game engine and not by a zip, so we can't check it
+const LAUNCHER_ID = "mod_msu_launcher";
+
+
+// ---------- Reading zip files ----------
+
+// Not every mod is saved as UTF-8
+function decodeText(data) {
+	try {
+		return new TextDecoder("utf-8", {fatal: true}).decode(data);
+	} catch {
+		return new TextDecoder("windows-1252").decode(data);
+	}
+}
+
+// Return the names of all files in the zip, each with the position of its data
+async function readFileList(file) {
+	const tail = new DataView(await file.slice(Math.max(0, file.size - 65557)).arrayBuffer());	// The end record is at most this long
+	let end = tail.byteLength - 22;
+	while (end >= 0 && tail.getUint32(end, true) !== 0x06054b50) end--;
+	if (end < 0) throw new Error("File is not a zip file");
+
+	const count = tail.getUint16(end + 10, true);
+	const start = tail.getUint32(end + 16, true);
+	const list = new DataView(await file.slice(start, start + tail.getUint32(end + 12, true)).arrayBuffer());
+	const ret = new Map();
+	for (let i = 0, position = 0; i < count; i++) {
+		if (list.getUint32(position, true) !== 0x02014b50) throw new Error("The file list of the zip is damaged");
+		const nameLength = list.getUint16(position + 28, true);
+		const name = decodeText(new Uint8Array(list.buffer, position + 46, nameLength));
+		ret.set(name.replaceAll("\\", "/"), {	// Some zips were made with the wrong slash
+			isEncrypted: (list.getUint16(position + 8, true) & 1) === 1,
+			method: list.getUint16(position + 10, true),
+			size: list.getUint32(position + 20, true),
+			position: list.getUint32(position + 42, true),
+		});
+		position += 46 + nameLength + list.getUint16(position + 30, true) + list.getUint16(position + 32, true);
+	}
+	return ret;
+}
+
+// Return the content of one file in the zip as text
+async function readText(file, entry) {
+	if (entry.isEncrypted) throw new Error("The zip is encrypted");
+	if (entry.method !== 0 && entry.method !== 8) throw new Error("The compression method is not supported");
+	const header = new DataView(await file.slice(entry.position, entry.position + 30).arrayBuffer());
+	const start = entry.position + 30 + header.getUint16(26, true) + header.getUint16(28, true);
+	const packed = file.slice(start, start + entry.size);
+	const stream = entry.method === 0 ? packed.stream() : packed.stream().pipeThrough(new DecompressionStream("deflate-raw"));
+	return decodeText(await new Response(stream).arrayBuffer().catch(() => { throw new Error("The zip is damaged"); }));
+}
+
+
+// ---------- Reading Squirrel code as text ----------
+
+const STRING = String.raw`"(?:\\.|[^"\\\n])*"`;
+const QUOTED = String.raw`@"(?:[^"]|"")*"|` + STRING + String.raw`|'(?:\\.|[^'\\\n])*'`;
+const COMMENT_REGEX = new RegExp(QUOTED + String.raw`|//[^\n]*|#[^\n]*|/\*.*?\*/`, "gs");
+const SYNTAX_REGEX = new RegExp(QUOTED + String.raw`|[()\[\]{},]`, "g");
+const ITEM_REGEX = new RegExp(String.raw`\s*(?:(?<string>` + STRING + String.raw`)|(?<number>\d+(?:\.\d+)*)|(?<path>(?:::)?[A-Za-z_]\w*(?:\.\w+)*))`, "y");
+const VALUE = String.raw`"?\s*(?:<-|=(?!=)|:(?!:))\s*((?:` + STRING + String.raw`|[^\n,;}"])+)`;	// What follows the name of a variable or table field
+const CALL_REGEX = /(?<![\w.])(?:::|this\.)?(mods_registerMod|mods_queue|Hooks\.register|Hooks\.__unverifiedRegister)\s*\(|\.(require)\s*\(/g;
+
+// Matches "mod_msu", "mod_msu >= 1.2.0 (Name) [Details]" and the older "mod_msu(>=1.2.0)"
+const REQUIREMENT_REGEX = /^(\w+)\s*(?:\(?\s*([<>=!]=?)\s*([\w.+-]+)|\((\d[\w.+-]*)\))?/;
+
+function removeComments(text) {
+	return text.replace(COMMENT_REGEX, match => "\"'@".includes(match[0]) ? match : " ");
+}
+
+// Return the comma separated parts from start up to the closing bracket
+function readBlock(text, start) {
+	const parts = [];
+	let depth = 0;
+	SYNTAX_REGEX.lastIndex = start;
+	for (const match of text.matchAll(SYNTAX_REGEX)) {
+		const token = match[0];
+		if ("([{".includes(token)) {
+			depth++;
+		} else if (")]}".includes(token)) {
+			if (depth === 0) return [...parts, text.slice(start, match.index)];
+			depth--;
+		} else if (token === "," && depth === 0) {
+			parts.push(text.slice(start, match.index));
+			start = match.index + 1;
+		}
+	}
+	return [...parts, text.slice(start)];
+}
+
+// Finds the values of variables in the .nut files of one zip, e.g. what ::Reforged.Version stands for
+class CodeReader {
+	constructor(file, entries) {
+		this.file = file;
+		this.entries = entries;
+		this.names = [...entries.keys()].filter(name => name.toLowerCase().endsWith(".nut"));
+		this.texts = new Map();
+	}
+
+	async getText(name) {
+		if (!this.texts.has(name)) this.texts.set(name, removeComments(await readText(this.file, this.entries.get(name))));
+		return this.texts.get(name);
+	}
+
+	// Look for table.field in one file. Return the code of its value or null
+	findField(table, field, text) {
+		const direct = text.match(new RegExp(String.raw`\b${table}\.${field}${VALUE}`));	// ::Table.Field <- value
+		if (direct) return direct[1];
+
+		const tableRegex = new RegExp(String.raw`\b${table}\s*(?:<-|=)\s*(?:[\w:.]+\s*(?:<-|=)\s*)?\{`, "g");	// ::Table <- { Field = value }
+		for (const match of text.matchAll(tableRegex)) {
+			let block = readBlock(text, match.index + match[0].length).join(",");
+			while (/\{[^{}]*\}/.test(block)) block = block.replace(/\{[^{}]*\}/g, "0");	// Fields of nested tables could have the same name
+			const value = block.match(new RegExp(String.raw`\b${field}${VALUE}`));
+			if (value) return value[1];
+		}
+		return null;
+	}
+
+	// Return the code of the value that path stands for, and the file content it was found in
+	async findValue(path, text, depth) {
+		const tables = path.replace(/^:+/, "").split(".");
+		const field = tables.pop();
+		if (tables.length === 0 || (tables.length === 1 && tables[0] === "this")) {
+			const match = text.match(new RegExp(String.raw`\blocal\s+${field}${VALUE}`)) || text.match(new RegExp(String.raw`(?<![\w.])${field}${VALUE}`));
+			return [match ? match[1] : null, text];
+		}
+
+		const table = tables.pop();
+		const value = this.findField(table, field, text);
+		if (value !== null) return [value, text];
+
+		const alias = text.match(new RegExp(String.raw`\blocal\s+${table}\s*=\s*((?:::)?[A-Za-z_][\w.]*)\s*[;\n]`));	// local table = ::SomethingElse;
+		if (alias && alias[1].split(/[.:]/).pop() !== table && depth <= 8) return this.findValue(`${alias[1]}.${field}`, text, depth + 1);
+
+		for (const name of this.names) {
+			const otherText = await this.getText(name);
+			const otherValue = otherText.includes(table) ? this.findField(table, field, otherText) : null;
+			if (otherValue !== null) return [otherValue, otherText];
+		}
+		return [null, text];
+	}
+
+	// Turn code like "a" + ::B.C into its text. Return null as text if that is not possible, and the end position
+	async resolve(code, text, position = 0, depth = 0) {
+		let result = "";
+		while (true) {
+			ITEM_REGEX.lastIndex = position;
+			const match = ITEM_REGEX.exec(code);
+			if (match === null || depth > 8) return [null, position + 1];	// The limit protects us from variables that refer to each other
+			position += match[0].length;
+
+			let value;
+			if (match.groups.string) {
+				value = match.groups.string.slice(1, -1).replaceAll('\\"', '"');
+			} else if (match.groups.number) {
+				value = match.groups.number;
+			} else {
+				const [valueCode, valueText] = await this.findValue(match.groups.path, text, depth);
+				value = valueCode === null ? null : (await this.resolve(valueCode, valueText, 0, depth + 1))[0];
+			}
+			if (code[position] === "(" || code[position] === "[") value = null;	// The result of a function is unknown to us
+			result = value === null || result === null ? null : result + value;
+
+			const plus = code.slice(position).match(/^\s*\+/);
+			if (!plus) return [result, position];
+			position += plus[0].length;
+		}
+	}
+
+	// Return all strings in code. Each entry can be a string, an array or a variable that contains one of them
+	async resolveList(code, text, depth = 0) {
+		const ret = [];
+		let position = 0;
+		while (position < code.length) {
+			ITEM_REGEX.lastIndex = position;
+			const match = ITEM_REGEX.exec(code);
+			if (match === null) {
+				position++;	// Brackets, commas and whitespace. Commas are optional in Squirrel, so we don't rely on them
+				continue;
+			}
+
+			const variable = match.groups.path?.split(/[.:]/).pop();
+			const array = variable && text.match(new RegExp(String.raw`\b${variable}\s*(?:<-|=)\s*\[`));
+			if (array && depth < 3) {
+				ret.push(...await this.resolveList(readBlock(text, array.index + array[0].length).join(","), text, depth + 1));
+				position += match[0].length;
+				continue;
+			}
+
+			const [value, end] = await this.resolve(code, text, position);
+			if (value !== null) ret.push(value);
+			position = end;
+		}
+		return ret;
+	}
+}
+
+
+// ---------- Versions and requirements ----------
+
+// Return a list of values to compare one by one. Like in Modern Hooks, a plain number like 1.04 counts as newer than any 1.2.3 version
+function parseVersion(version) {
+	const match = version.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
+	if (match) {
+		const numbers = [0, Number(match[1]), Number(match[2]), Number(match[3])];
+		if (match[4] === undefined) return [...numbers, 1];
+		return [...numbers, 0, ...match[4].split(".").flatMap(part => /^\d+$/.test(part) ? [0, Number(part)] : [1, part])];
+	}
+	const number = version.match(/^\d+(?:\.\d+)?/);
+	return number ? [1, Number(number[0])] : null;
+}
+
+// Return a negative number if version a is older than b, 0 if they are equal and a positive number if a is newer
+function compareVersions(a, b) {
+	for (let i = 0; i < Math.min(a.length, b.length); i++) {
+		if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+	}
+	return a.length - b.length;
+}
+
+function isMetBy(requirement, version) {
+	const wanted = parseVersion(requirement.version || ""), actual = parseVersion(version || "");
+	if (wanted === null || actual === null) return true;	// We only complain if we are sure
+	const order = compareVersions(actual, wanted);
+	switch (requirement.operator) {
+		case "<": return order < 0;
+		case "<=": return order <= 0;
+		case ">": return order > 0;
+		case ">=": return order >= 0;
+		case "!": case "!=": return order !== 0;
+		default: return order === 0;
+	}
+}
+
+// Return a list with the requirement, or an empty list if there is none
+function parseRequirement(text) {
+	const match = text.trim().match(REQUIREMENT_REGEX);
+	return match ? [{id: match[1], operator: match[2] || "=", version: match[3] || match[4]}] : [];
+}
+
+function printRequirement(requirement, name = requirement.id) {
+	return requirement.version ? `${name} ${requirement.operator} ${requirement.version}` : name;
+}
+
+
+// ---------- Mods ----------
+
+// The game ships compiled .cnut scripts, mods replace them with .nut scripts. Both count as the same file
+function getFileKey(name) {
+	return name.toLowerCase().replace(/\.c?nut$/, "");
+}
+
+function isGameId(id) {
+	return id === "vanilla" || id.startsWith("dlc_") || id === ENGINE_ID;
+}
+
+// Return a function that sorts by the value that getKey returns
+function compareBy(getKey) {
+	return (a, b) => getKey(a) < getKey(b) ? -1 : getKey(a) > getKey(b) ? 1 : 0;
+}
+
+// One zip in the data folder. It can contain several mods, or none that we can recognize
+class ModZip {
+	mods = [];
+	files = new Map();	// File key -> file name. Only files that could collide with those of another mod
+	overwritten = [];	// Files of the game that this zip replaces
+	problems = [];
+	usedFrameworks = new Set();
+	isCompiled = false;
+	isDamaged = false;
+	// These are filled by Library, because they depend on the other zips
+	allRequirements = new Set();
+	requiredBy = [];
+	onlyNeededHere = [];
+	fileConflicts = new Map();	// Other ModZip -> names of the files that both contain. Vanilla files are in this.overwritten
+
+	async read(file, vanillaFiles) {
+		this.fileName = file.name;
+		try {
+			const entries = await readFileList(file);
+			for (const name of entries.keys()) {
+				if (name.endsWith("/")) continue;
+				if (name.includes("/") && !name.startsWith(".")) this.files.set(getFileKey(name), name);	// Skips e.g. readme.txt and .git
+				if (vanillaFiles.has(getFileKey(name))) this.overwritten.push(name);
+			}
+			this.overwritten.sort();
+			await this.readMods(new CodeReader(file, entries));
+		} catch (error) {	// Damaged or encrypted. The other mods should still be shown
+			this.problems.push(`Can not be read: ${error.message}`);
+			this.isDamaged = true;
+		}
+
+		// The mod with the most requirements is usually the main one, the others are its parts
+		this.mods.sort((a, b) => b.requirements.length - a.requirements.length || a.depth - b.depth);
+		this.kind = [MODERN, LEGACY].find(kind => this.mods.some(mod => mod.kinds.has(kind))) || OTHER;
+		this.ids = new Set(this.mods.map(mod => mod.id));
+		this.name = this.mods.length > 0 ? this.mods[0].name : file.name.slice(0, -".zip".length);
+		this.title = this.name + (this.mods.length > 1 ? ` (+${this.mods.length - 1})` : "");
+		this.version = this.mods.length > 0 ? this.mods[0].version || "?" : "";
+		return this;
+	}
+
+	async readMods(reader) {
+		const preload = [...reader.entries.keys()].filter(name => name.toLowerCase().startsWith("scripts/!mods_preload/"));
+		this.isCompiled = preload.some(name => name.toLowerCase().endsWith(".cnut"));
+		for (const name of preload) {
+			if (name.toLowerCase().endsWith(".nut")) await this.readRegistrations(reader, await reader.getText(name), name.split("/").length);
+		}
+	}
+
+	async readRegistrations(reader, text, depth) {
+		let current = null;	// Requirements belong to the mod that was registered last in the same file
+		if (/\bmods_\w+\s*\(/.test(text)) this.usedFrameworks.add(LEGACY);
+		if (/::Hooks\./.test(text)) this.usedFrameworks.add(MODERN);
+
+		for (const match of text.matchAll(CALL_REGEX)) {
+			const calledFunction = match[1] || match[2];
+			const codes = readBlock(text, match.index + match[0].length);
+			const getArgument = async index => index < codes.length ? (await reader.resolve(codes[index], text))[0] : null;
+
+			if (calledFunction === "require") {
+				if (current) current.requirements.push(...(await reader.resolveList(codes.join(","), text)).flatMap(parseRequirement));
+				continue;
+			}
+
+			const id = await getArgument(0);
+			if (calledFunction === "mods_queue") {
+				const target = this.mods.find(mod => mod.id === id) || current;
+				for (const part of (await getArgument(1) || "").split(",").map(part => part.trim())) {
+					if (target && part && !"!<>".includes(part[0])) target.requirements.push(...parseRequirement(part));	// These are conflicts and load order, which we ignore
+				}
+				continue;
+			}
+
+			// Modern Hooks and old versions of MSU register the game itself and its DLCs as mods
+			if (id === null || codes.length < 2 || id === "vanilla" || id.startsWith("dlc")) continue;
+			current = this.mods.find(mod => mod.id === id);
+			if (!current) {
+				current = {id, version: await getArgument(1), name: await getArgument(2) || id, depth, kinds: new Set(), requirements: []};
+				this.mods.push(current);
+			}
+			current.kinds.add(calledFunction === "mods_registerMod" ? LEGACY : MODERN);
+		}
+	}
+
+	// Return what this zip needs from outside. If a mod is required several times, the entries with a version win
+	getRequirements() {
+		const ret = new Map();
+		for (const requirement of this.mods.flatMap(mod => mod.requirements)) {
+			if (!ret.has(printRequirement(requirement))) ret.set(printRequirement(requirement), requirement);
+		}
+		for (const requirement of [...ret.values()]) {
+			if (requirement.version) ret.delete(requirement.id);
+		}
+
+		// A mod that supports both frameworks needs neither of them in particular
+		for (const kinds of this.mods.length > 0 ? this.mods.map(mod => mod.kinds) : [this.usedFrameworks]) {
+			if (kinds.size !== 1) continue;
+			const id = FRAMEWORK_IDS[[...kinds][0]];
+			if (![...ret.values()].some(requirement => requirement.id === id)) ret.set(id, {id});
+		}
+		return [...ret.values()].filter(requirement => !this.ids.has(requirement.id));
+	}
+
+	isNotRequired() {
+		return this.kind !== OTHER && this.requiredBy.length === 0;
+	}
+}
+
+// Read e.g. "1,5,2,3" from the exe and return it like Modern Hooks does: "1.5.2-3". Return null if that is not possible
+async function readGameVersion(file) {
+	if (!file) return null;
+	const text = new TextDecoder("utf-16le").decode(await file.arrayBuffer());
+	const position = text.indexOf("FileVersion");
+	const match = position === -1 ? null : text.slice(position, position + 40).match(/(\d+)[,.] ?(\d+)[,.] ?(\d+)[,.] ?(\d+)/);
+	return match ? `${match[1]}.${match[2]}.${match[3]}-${match[4]}` : null;
+}
+
+// All zips of one data folder and how they depend on each other
+class Library {
+	zips = [];
+	vanillaFiles = new Set();
+	gameVersion = null;
+	providers = new Map();	// mod ID -> all zips that contain this mod
+
+	// files are all files of the chosen folder and its subfolders, folder is the path of the data folder
+	async read(files, folder, showProgress) {
+		const dataFiles = files.filter(file => file.webkitRelativePath === folder + file.name);
+		for (const file of dataFiles.filter(file => /^data_.*\.dat$/i.test(file.name))) {	// These are normal zip files
+			const entries = await readFileList(file).catch(() => new Map());
+			for (const name of entries.keys()) {
+				if (!name.endsWith("/")) this.vanillaFiles.add(getFileKey(name));
+			}
+		}
+		const exePath = folder.replace(/[^/]*\/$/, "win32/BattleBrothers.exe");	// Only there if the player chose the game folder
+		this.gameVersion = await readGameVersion(files.find(file => file.webkitRelativePath === exePath));
+
+		const zipFiles = dataFiles.filter(file => file.name.toLowerCase().endsWith(".zip")).sort(compareBy(file => file.name.toLowerCase()));
+		for (const file of zipFiles) {
+			showProgress(`Reading ${this.zips.length + 1} of ${zipFiles.length}: ${file.name}`);
+			this.zips.push(await new ModZip().read(file, this.vanillaFiles));
+		}
+		for (const zip of this.zips) {
+			for (const id of zip.ids) this.providers.set(id, [...this.getProviders(id), zip]);
+		}
+
+		this.findFileConflicts();
+		const needs = new Map(this.zips.map(zip => [zip, zip.getRequirements().map(requirement => requirement.id)]));
+		for (const zip of this.zips) {
+			zip.requiredBy = this.zips.filter(other => other !== zip && needs.get(other).some(id => zip.ids.has(id)));
+			zip.allRequirements = this.collectRequirements(zip, needs);
+			zip.problems.push(...this.findProblems(zip));
+		}
+		for (const zip of this.zips) zip.onlyNeededHere = this.findOnlyNeededHere(zip);
+		return this;
+	}
+
+	getProviders(id) {
+		return this.providers.get(id) || [];
+	}
+
+	// Find files that several zips contain under the same path. The game only uses one of them
+	findFileConflicts() {
+		const owners = new Map();
+		for (const zip of this.zips) {
+			for (const key of zip.files.keys()) {
+				if (!owners.has(key)) owners.set(key, []);
+				owners.get(key).push(zip);
+			}
+		}
+		for (const [key, zips] of [...owners].sort(compareBy(([key]) => key))) {
+			if (key.startsWith("preload/") && this.providers.has(LAUNCHER_ID)) continue;	// The MSU Launcher merges these files of all mods
+			for (const zip of zips) {
+				for (const other of zips) {
+					if (other === zip) continue;
+					if (!zip.fileConflicts.has(other)) zip.fileConflicts.set(other, []);
+					zip.fileConflicts.get(other).push(zip.files.get(key));
+				}
+			}
+		}
+	}
+
+	// Return the IDs of all direct and indirect requirements, without the game and its DLCs
+	collectRequirements(zip, needs) {
+		const ret = new Set(), todo = [...needs.get(zip)];
+		while (todo.length > 0) {
+			const id = todo.pop();
+			if (ret.has(id) || zip.ids.has(id) || isGameId(id)) continue;
+			ret.add(id);
+			for (const provider of this.getProviders(id)) todo.push(...needs.get(provider));
+		}
+		return ret;
+	}
+
+	// Return all requirements of the zip that nobody would need anymore without it
+	findOnlyNeededHere(zip) {
+		let ret = [...new Set([...zip.allRequirements].flatMap(id => this.getProviders(id)))].filter(other => other !== zip);
+		while (true) {
+			const remaining = ret.filter(other => other.requiredBy.every(user => user === zip || ret.includes(user)));
+			if (remaining.length === ret.length) return ret.sort(compareBy(other => other.name.toLowerCase()));
+			ret = remaining;
+		}
+	}
+
+	// Return the problem with this requirement or null
+	checkRequirement(requirement) {
+		const {id, operator, version} = requirement;
+		if (id === ENGINE_ID) return null;
+		if (id === "vanilla") return isMetBy(requirement, this.gameVersion) ? null : `Wrong game version: ${this.gameVersion} (needs ${operator} ${version})`;
+		if (id.startsWith("dlc_")) return this.vanillaFiles.size > 0 && !this.vanillaFiles.has(`scripts/dlc/${id}`) ? `Missing DLC: ${id}` : null;
+
+		const versions = this.getProviders(id).flatMap(zip => zip.mods).filter(mod => mod.id === id).map(mod => mod.version);
+		if (versions.length === 0) return `Missing: ${printRequirement(requirement)}`;
+		if (versions.some(other => isMetBy(requirement, other))) return null;
+		return `Wrong version: ${id} ${versions[0]} (needs ${operator} ${version})`;
+	}
+
+	findProblems(zip) {
+		const ret = zip.getRequirements().map(requirement => this.checkRequirement(requirement)).filter(problem => problem !== null);
+		for (const id of [...zip.ids].sort()) {
+			for (const other of this.getProviders(id)) {
+				if (other !== zip) ret.push(`Duplicate: ${id} is also in ${other.fileName}`);
+			}
+		}
+		for (const [other, names] of zip.fileConflicts) {
+			ret.push(`File conflict: ${names.length} ${names.length === 1 ? "file is" : "files are"} also in ${other.fileName}`);
+		}
+		return ret;
+	}
+}
+
+
+// ---------- Window ----------
+
+const COLUMNS = [	// Title, sort key (null if sorting makes no sense)
+	["File", zip => zip.fileName.toLowerCase()],
+	["Name", zip => zip.name.toLowerCase()],
+	["Version", null],
+	["Requires", zip => zip.allRequirements.size],
+	["Required by", zip => zip.requiredBy.length],
+	["Overwrites", zip => zip.overwritten.length],
+];
+
+const chooseButton = document.getElementById("choose");
+const folderInput = document.getElementById("folder");
+const statusLabel = document.getElementById("status");
+const titles = document.getElementById("titles");
+const list = document.getElementById("list");
+
+let library = null;
+let selectedName = null;	// File name of the selected zip
+let sortColumn = 0;
+let isReversed = false;
+const collapsedKinds = new Set();
+
+function addElement(parent, tag, text = "", className = "") {
+	const ret = parent.appendChild(document.createElement(tag));
+	ret.textContent = text;	// This never treats the text of a mod as HTML
+	ret.className = className;
+	return ret;
+}
+
+async function readFolder() {
+	const files = [...folderInput.files];
+	const marker = files.find(file => file.name === "data_001.dat");
+	if (!marker) {
+		statusLabel.textContent = "This is not the folder of Battle Brothers. Its data folder must contain the file data_001.dat";
+		return;
+	}
+
+	chooseButton.disabled = true;
+	try {
+		const folder = marker.webkitRelativePath.slice(0, -marker.name.length);
+		library = await new Library().read(files, folder, text => { statusLabel.textContent = text; });
+		statusLabel.textContent = library.gameVersion ? `Game version: ${library.gameVersion}` : "Game version unknown. Choose the game folder instead of its data folder to check it too";
+		const problems = library.zips.filter(zip => zip.problems.length > 0).length;
+		const notRequired = library.zips.filter(zip => zip.isNotRequired()).length;
+		document.getElementById("summary").textContent = `${library.zips.length} zips, ${problems} with problems, ${notRequired} not required by any other mod`;
+		showDetails([["Select a mod to see its details", ""]], []);
+		collapsedKinds.clear();	// Otherwise fitColumns would not know the hidden texts
+		showList();
+		fitColumns();
+	} catch (error) {
+		statusLabel.textContent = `The folder could not be read: ${error.message}`;
+	}
+	chooseButton.disabled = false;
+}
+
+function showList() {
+	for (const [index, [title]] of COLUMNS.entries()) {
+		const arrow = index !== sortColumn ? "" : isReversed ? " \u25bc" : " \u25b2";
+		titles.children[index].querySelector("button").textContent = title + arrow;
+	}
+
+	list.replaceChildren();
+	const compare = compareBy(COLUMNS[sortColumn][1]);
+	for (const kind of [MODERN, LEGACY, OTHER]) {
+		const zips = library.zips.filter(zip => zip.kind === kind).sort((a, b) => isReversed ? compare(b, a) : compare(a, b));
+		if (zips.length === 0) continue;
+
+		const isCollapsed = collapsedKinds.has(kind);
+		const category = addElement(list, "tr", "", "category");
+		addElement(category, "td", `${isCollapsed ? "\u25b8" : "\u25be"} ${kind} (${zips.length})`).colSpan = COLUMNS.length;
+		category.addEventListener("click", () => {
+			if (isCollapsed) collapsedKinds.delete(kind);
+			else collapsedKinds.add(kind);
+			showList();
+		});
+		if (isCollapsed) continue;
+
+		for (const zip of zips) {
+			const row = addElement(list, "tr", "", zip.problems.length > 0 ? "problem" : zip.isNotRequired() ? "notRequired" : "");
+			for (const text of getCells(zip)) addElement(row, "td", text);
+			row.tabIndex = 0;	// Without this, the row could not get the focus
+			row.addEventListener("focus", () => selectZip(zip, row));
+			if (zip.fileName === selectedName) selectZip(zip, row);
+		}
+	}
+}
+
+// Make every column as wide as its longest text. After that, the player can resize them
+function fitColumns() {
+	const table = document.getElementById("table");
+	const boxes = [...titles.children].map(title => title.firstChild);
+	table.className = "";
+	for (const box of boxes) box.style.width = "";
+	const widths = boxes.map(box => box.offsetWidth);
+	for (const [index, box] of boxes.entries()) box.style.width = `${widths[index]}px`;
+	table.className = "fitted";
+}
+
+function getCells(zip) {
+	if (zip.isDamaged) return [zip.fileName, zip.title, "?", "?", "?", zip.overwritten.length || "?"];
+	return [zip.fileName, zip.title, zip.version, zip.allRequirements.size, zip.kind === OTHER ? "" : zip.requiredBy.length, zip.overwritten.length || ""];
+}
+
+function sortBy(column) {
+	isReversed = column === sortColumn && !isReversed;
+	sortColumn = column;
+	showList();
+}
+
+function selectZip(zip, row) {
+	selectedName = zip.fileName;
+	list.querySelector(".selected")?.classList.remove("selected");
+	row.classList.add("selected");
+	showDetails(...getDetails(zip));
+}
+
+// Select the next or previous mod with the arrow keys
+function onKeyDown(event) {
+	const next = {ArrowDown: "nextElementSibling", ArrowUp: "previousElementSibling"}[event.key];
+	if (!next) return;
+	event.preventDefault();
+	let row = event.target[next];
+	while (row?.className === "category") row = row[next];
+	row?.focus();
+}
+
+function showDetails(left, right) {
+	for (const [id, lines] of [["left", left], ["right", right]]) {
+		const panel = document.getElementById(id);
+		panel.replaceChildren();
+		for (const [text, style] of lines) addElement(panel, "p", text, style);
+		panel.scrollTop = 0;
+	}
+}
+
+// Return the lines of the left and the right details panel, each with the name of its text style
+function getDetails(zip) {
+	const left = [[zip.title, "title"], [`${zip.fileName}, ${zip.kind}`, ""]], right = [];
+
+	function add(panel, heading, lines, style = "item") {
+		if (lines.length > 0) panel.push([heading, "heading"], ...lines.map(line => [line, style]));
+	}
+
+	function describe(id) {
+		const mod = library.getProviders(id)[0]?.mods.find(mod => mod.id === id);
+		return mod && mod.name !== id ? `${mod.name} (${id})` : id;
+	}
+
+	add(left, "Problems", zip.problems, "item problem");
+	add(left, "Contains", zip.mods.map(mod => `${mod.name}, ID: ${mod.id}, Version: ${mod.version || "unknown"}`));
+	if (zip.mods.length === 0) {
+		const reason = zip.isDamaged ? "The zip can't be read" : zip.isCompiled ? "Its code is compiled, so we can't read it" : "It does not register as a mod";
+		add(left, "Contains", [`${reason}. Requirements, duplicates and whether other mods need it are therefore unknown`]);
+	}
+
+	const requirements = zip.getRequirements();
+	const indirectIds = [...zip.allRequirements].filter(id => !requirements.some(requirement => requirement.id === id));
+	add(left, "Requires", requirements.map(requirement => printRequirement(requirement, describe(requirement.id))));
+	add(left, "Requires indirectly", indirectIds.sort().map(describe));
+	add(left, "Required by", zip.requiredBy.map(other => other.title));
+	add(left, "Only needed by this mod (if you remove it, these are not required anymore either)", zip.onlyNeededHere.map(other => `${other.fileName} (${other.title})`));
+	for (const [other, names] of zip.fileConflicts) add(right, `File conflicts with ${other.fileName}`, names);
+	add(right, `Overwrites ${zip.overwritten.length} vanilla files`, zip.overwritten);
+	return [left, right];
+}
+
+document.title += ` ${VERSION}`;
+for (const [index, [title, sortKey]] of COLUMNS.entries()) {
+	const button = addElement(addElement(addElement(titles, "th"), "div"), "button", title);
+	if (sortKey) button.addEventListener("click", () => library && sortBy(index));
+}
+chooseButton.addEventListener("click", () => {
+	folderInput.value = "";	// Otherwise nothing happens if the same folder is chosen again
+	folderInput.click();
+});
+folderInput.addEventListener("change", readFolder);
+list.addEventListener("keydown", onKeyDown);
+</script>
+</body>
+</html>
