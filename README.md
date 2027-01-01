@@ -9,6 +9,8 @@ It reads the mods in your `data` folder and shows you:
 
 It only gives you an overview. You still add and remove the mod zips yourself.
 
+<img width="1241" height="791" alt="image" src="https://github.com/user-attachments/assets/d114ea40-ff6a-4582-af6b-2d32aa2c9b92" />
+
 # Which version?
 
 There are two versions. Both show the same information about your mods, so you only need one of them. **If you are unsure, take the HTML version.**
